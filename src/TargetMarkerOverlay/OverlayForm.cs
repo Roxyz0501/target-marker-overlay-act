@@ -27,11 +27,30 @@ namespace TargetMarkerOverlay
 
         private readonly Color transparencyColor = Color.FromArgb(1, 2, 3);
         private readonly MarkerStateTracker tracker;
-        private readonly Dictionary<string, Image> jobImages = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Lazy<Image>> jobImages = new Dictionary<string, Lazy<Image>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly MarkerInfo[] MarkerInfoByCode = Enumerable.Range(0, 17).Select(MarkerCatalog.Get).ToArray();
+        private static readonly Dictionary<int, JobInfo> JobsById = JobCatalog.All.ToDictionary(job => job.Id);
+        private static readonly JobInfo UnknownJob = JobCatalog.Get(0);
+        private static readonly int[] MarkerColumns = { 220, 318, 416, 515, 613 };
+        private static readonly int[] MarkerRows = { 111, 216, 316, 415 };
+        private Image markerSprite;
+        private readonly Font titleLarge = new Font("Yu Gothic UI Semibold", 9.2f, FontStyle.Bold);
+        private readonly Font titleSmall = new Font("Yu Gothic UI Semibold", 8.2f, FontStyle.Bold);
+        private readonly Font statusLocked = new Font("Segoe UI", 7.2f, FontStyle.Bold);
+        private readonly Font statusUnlocked = new Font("Segoe UI", 7.2f);
+        private readonly Font jobFont = new Font("Segoe UI", 6.5f, FontStyle.Bold);
+        private readonly Font nameLarge = new Font("Yu Gothic UI Semibold", 9.3f, FontStyle.Bold);
+        private readonly Font nameSmall = new Font("Yu Gothic UI Semibold", 8.3f, FontStyle.Bold);
+        private readonly Font labelFont = new Font("Segoe UI Semibold", 6.9f);
+        private readonly Font markerFont = new Font("Segoe UI", 13f, FontStyle.Bold);
+        private readonly StringFormat centered = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        private readonly StringFormat nameFormat = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        private readonly MethodInvoker drainRefresh;
+        private readonly int uiThreadId = Thread.CurrentThread.ManagedThreadId;
+        private int refreshQueued;
         private readonly System.Threading.Timer boundsSaveTimer;
         private PluginSettings settings;
         private List<MarkerAssignment> rows = new List<MarkerAssignment>();
-        private Image markerSprite;
         private volatile bool initialized;
         private bool appliedLocked;
         private volatile bool disposing;
@@ -49,6 +68,7 @@ namespace TargetMarkerOverlay
         {
             this.settings = settings;
             this.tracker = tracker;
+            drainRefresh = DrainRefresh;
             appliedLocked = settings.Locked;
             AutoScaleMode = AutoScaleMode.None;
             BackColor = transparencyColor;
@@ -148,15 +168,31 @@ namespace TargetMarkerOverlay
 
         private void OnStateChanged(object sender, EventArgs e)
         {
-            if (IsDisposed || disposing) return;
-            if (InvokeRequired)
+            if (disposing || !IsHandleCreated) return;
+            // InvokeRequired may return false on a worker while a lock toggle
+            // recreates the window handle. Only the owner can refresh directly.
+            if (Thread.CurrentThread.ManagedThreadId != uiThreadId)
             {
-                try { BeginInvoke(new Action(() => { if (!IsDisposed && !disposing) RefreshRows(); })); }
-                catch (ObjectDisposedException) { }
-                catch (InvalidOperationException) { }
+                if (Interlocked.Exchange(ref refreshQueued, 1) != 0) return;
+                try { BeginInvoke(drainRefresh); }
+                catch (InvalidOperationException) { Interlocked.Exchange(ref refreshQueued, 0); }
                 return;
             }
             RefreshRows();
+        }
+
+        private void DrainRefresh()
+        {
+            // Free the slot BEFORE taking a snapshot. A concurrent delete must be able
+            // to schedule another refresh even when the current snapshot is in flight.
+            Interlocked.Exchange(ref refreshQueued, 0);
+            if (!disposing && IsHandleCreated) RefreshRows();
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            Interlocked.Exchange(ref refreshQueued, 0);
+            base.OnHandleDestroyed(e);
         }
 
         public void ApplySettings(PluginSettings newSettings, bool restoreBounds = false)
@@ -183,29 +219,41 @@ namespace TargetMarkerOverlay
 
         private void RefreshRows()
         {
-            rows = Sort(tracker.Snapshot()).ToList();
-            var shouldShow = settings.OverlayEnabled && (!settings.HideWhenEmpty || rows.Count > 0);
+            if (!settings.OverlayEnabled)
+            {
+                rows.Clear();
+                if (Visible) Hide();
+                return;
+            }
+            var snapshot = tracker.Snapshot();
+            rows = snapshot.Count < 2 ? snapshot : Sort(snapshot).ToList();
+            var shouldShow = !settings.HideWhenEmpty || rows.Count > 0;
             if (shouldShow)
             {
                 if (!Visible) Show();
                 Invalidate(true);
             }
-            else Hide();
+            else if (Visible) Hide();
         }
+
+        private static MarkerInfo Marker(int code) =>
+            (uint)code < MarkerInfoByCode.Length ? MarkerInfoByCode[code] : MarkerCatalog.Get(code);
+
+        private static JobInfo Job(int id) => id == 0 ? UnknownJob : JobsById.TryGetValue(id, out var job) ? job : JobCatalog.Get(id);
 
         private IEnumerable<MarkerAssignment> Sort(IEnumerable<MarkerAssignment> source)
         {
-            Func<MarkerAssignment, int> marker = x => settings.Priority(settings.MarkerPriorities, MarkerCatalog.Get(x.MarkerCode).Group.ToString(), 9999);
-            Func<MarkerAssignment, int> role = x => settings.Priority(settings.RolePriorities, JobCatalog.Get(x.JobId).Role.ToString(), 9999);
-            Func<MarkerAssignment, int> job = x => settings.Priority(settings.JobPriorities, JobCatalog.Get(x.JobId).Abbreviation, 9999);
+            Func<MarkerAssignment, int> marker = x => settings.Priority(settings.MarkerPriorities, Marker(x.MarkerCode).Group.ToString(), 9999);
+            Func<MarkerAssignment, int> role = x => settings.Priority(settings.RolePriorities, Job(x.JobId).Role.ToString(), 9999);
+            Func<MarkerAssignment, int> job = x => settings.Priority(settings.JobPriorities, Job(x.JobId).Abbreviation, 9999);
             switch (settings.SortMode)
             {
                 case SortMode.RoleFirst:
-                    return source.OrderBy(role).ThenBy(job).ThenBy(marker).ThenBy(x => MarkerCatalog.Get(x.MarkerCode).Number);
+                    return source.OrderBy(role).ThenBy(job).ThenBy(marker).ThenBy(x => Marker(x.MarkerCode).Number);
                 case SortMode.JobFirst:
-                    return source.OrderBy(job).ThenBy(role).ThenBy(marker).ThenBy(x => MarkerCatalog.Get(x.MarkerCode).Number);
+                    return source.OrderBy(job).ThenBy(role).ThenBy(marker).ThenBy(x => Marker(x.MarkerCode).Number);
                 default:
-                    return source.OrderBy(marker).ThenBy(x => MarkerCatalog.Get(x.MarkerCode).Number).ThenBy(role).ThenBy(job);
+                    return source.OrderBy(marker).ThenBy(x => Marker(x.MarkerCode).Number).ThenBy(role).ThenBy(job);
             }
         }
 
@@ -253,14 +301,14 @@ namespace TargetMarkerOverlay
             }
             using (var diamond = new SolidBrush(Color.FromArgb(225, 219, 180, 102)))
                 g.FillPolygon(diamond, new[] { new Point(14, 18), new Point(18, 22), new Point(14, 26), new Point(10, 22) });
-            using (var titleFont = new Font("Yu Gothic UI Semibold", Width < 285 ? 8.2f : 9.2f, FontStyle.Bold))
+            var titleFont = Width < 285 ? titleSmall : titleLarge;
             using (var titleBrush = new SolidBrush(Color.FromArgb(239, 221, 178)))
                 g.DrawString(Width < 180 ? "TM" : Localization.Get(settings.EffectiveLanguage, "OverlayTitle"), titleFont, titleBrush, 25, 14);
 
             var statusText = settings.Locked ? rows.Count.ToString() : Localization.Get(settings.EffectiveLanguage, "Unlocked");
             if (Width >= 300)
             {
-                using (var statusFont = new Font("Segoe UI", 7.2f, settings.Locked ? FontStyle.Bold : FontStyle.Regular))
+                var statusFont = settings.Locked ? statusLocked : statusUnlocked;
                 using (var statusBrush = new SolidBrush(settings.Locked ? Color.FromArgb(150, 170, 180, 195) : Color.FromArgb(218, 201, 172, 112)))
                 {
                     var size = g.MeasureString(statusText, statusFont);
@@ -275,9 +323,8 @@ namespace TargetMarkerOverlay
 
             if (rows.Count == 0 && !settings.HideWhenEmpty)
             {
-                using (var waitFont = new Font("Yu Gothic UI", 9f))
                 using (var waitBrush = new SolidBrush(Color.FromArgb(155, 168, 178, 193)))
-                    g.DrawString(Localization.Get(settings.EffectiveLanguage, "MarkerWaiting"), waitFont, waitBrush, 14, HeaderHeight + 13);
+                    g.DrawString(Localization.Get(settings.EffectiveLanguage, "MarkerWaiting"), Font, waitBrush, 14, HeaderHeight + 13);
             }
             DrawResizeGrip(g);
             using (var border = new Pen(BackgroundColor(175, 161, 126, 70)))
@@ -286,8 +333,8 @@ namespace TargetMarkerOverlay
 
         private void DrawRow(Graphics g, MarkerAssignment row, int y, int index)
         {
-            var job = JobCatalog.Get(row.JobId);
-            var marker = MarkerCatalog.Get(row.MarkerCode);
+            var job = Job(row.JobId);
+            var marker = Marker(row.MarkerCode);
             var rect = new Rectangle(7, y + 2, Width - 14, RowHeight - 4);
             using (var background = new LinearGradientBrush(rect,
                        BackgroundColor(116, job.RoleColor), BackgroundColor(52, job.RoleColor), LinearGradientMode.Horizontal))
@@ -302,17 +349,12 @@ namespace TargetMarkerOverlay
 
             var jobRect = new Rectangle(14, y + 8, 30, 30);
             using (var iconBackground = new SolidBrush(Color.FromArgb(150, 8, 10, 15))) g.FillEllipse(iconBackground, jobRect);
-            Image jobImage;
-            if (!string.IsNullOrEmpty(job.AssetName) && jobImages.TryGetValue(job.AssetName, out jobImage))
-                g.DrawImage(jobImage, jobRect);
+            if (!string.IsNullOrEmpty(job.AssetName) && jobImages.TryGetValue(job.AssetName, out var jobImage) && jobImage.Value != null)
+                g.DrawImageUnscaled(jobImage.Value, jobRect.Location);
             else
             {
-                using (var f = new Font("Segoe UI", 6.5f, FontStyle.Bold))
                 using (var b = new SolidBrush(Color.White))
-                {
-                    var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                    g.DrawString(job.Abbreviation, f, b, jobRect, sf);
-                }
+                    g.DrawString(job.Abbreviation, jobFont, b, jobRect, centered);
             }
 
             var markerRect = new Rectangle(Width - 52, y + 4, 40, 40);
@@ -321,12 +363,10 @@ namespace TargetMarkerOverlay
             var nameWidth = Math.Max(20, nameRight - 51);
             if (settings.ShowCharacterName)
             {
-                using (var nameFont = new Font("Yu Gothic UI Semibold", Width < 280 ? 8.3f : 9.3f, FontStyle.Bold))
-                using (var labelFont = new Font("Segoe UI Semibold", 6.9f, FontStyle.Regular))
+                var nameFont = Width < 280 ? nameSmall : nameLarge;
                 using (var nameBrush = new SolidBrush(Color.FromArgb(250, 249, 242)))
                 using (var labelBrush = new SolidBrush(Color.FromArgb(190, 206, 213, 225)))
                 {
-                    var nameFormat = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
                     var displayName = settings.AnonymousMode ? "Player " + (index + 1).ToString("00") : (row.TargetName ?? "Unknown");
                     g.DrawString(displayName, nameFont, nameBrush, new RectangleF(51, y + 6, nameWidth, 22), nameFormat);
                     g.DrawString(job.Abbreviation + "  •  " + LocalizedMarkerLabel(marker), labelFont, labelBrush, new RectangleF(51, y + 27, nameWidth, 15));
@@ -345,11 +385,7 @@ namespace TargetMarkerOverlay
 
             using (var fill = new SolidBrush(Color.FromArgb(225, 115, 91, 61))) g.FillEllipse(fill, destination);
             using (var text = new SolidBrush(Color.White))
-            using (var font = new Font("Segoe UI", 13f, FontStyle.Bold))
-            {
-                var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                g.DrawString(marker.Number.ToString(), font, text, destination, format);
-            }
+                g.DrawString(marker.Number.ToString(), markerFont, text, destination, centered);
         }
 
         private string LocalizedMarkerLabel(MarkerInfo marker)
@@ -366,8 +402,6 @@ namespace TargetMarkerOverlay
 
         private static Rectangle MarkerSource(int code)
         {
-            var columns = new[] { 220, 318, 416, 515, 613 };
-            var rows = new[] { 111, 216, 316, 415 };
             int column, row;
             if (code >= 0 && code <= 4) { column = code; row = 0; }
             else if (code >= 14 && code <= 16) { column = code - 14; row = 1; }
@@ -377,7 +411,7 @@ namespace TargetMarkerOverlay
             else if (code >= 10 && code <= 11) { column = code - 7; row = 2; }
             else if (code >= 12 && code <= 13) { column = code - 12; row = 3; }
             else return Rectangle.Empty;
-            return new Rectangle(columns[column], rows[row], 76, 76);
+            return new Rectangle(MarkerColumns[column], MarkerRows[row], 76, 76);
         }
 
         private void DrawResizeGrip(Graphics g)
@@ -447,15 +481,8 @@ namespace TargetMarkerOverlay
             {
                 if (name.IndexOf("Assets.Jobs.", StringComparison.OrdinalIgnoreCase) >= 0 && name.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
                 {
-                    using (var stream = asm.GetManifestResourceStream(name))
-                    {
-                        if (stream == null) continue;
-                        using (var source = Image.FromStream(stream))
-                        {
-                            var key = Path.GetFileNameWithoutExtension(name.Substring(name.IndexOf("Assets.Jobs.", StringComparison.OrdinalIgnoreCase) + "Assets.Jobs.".Length));
-                            jobImages[key] = new Bitmap(source);
-                        }
-                    }
+                    var key = Path.GetFileNameWithoutExtension(name.Substring(name.IndexOf("Assets.Jobs.", StringComparison.OrdinalIgnoreCase) + "Assets.Jobs.".Length));
+                    jobImages[key] = new Lazy<Image>(() => LoadJobIcon(asm, name), false);
                 }
                 else if (name.IndexOf("Assets.Markers.", StringComparison.OrdinalIgnoreCase) >= 0 && name.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase))
                 {
@@ -466,16 +493,45 @@ namespace TargetMarkerOverlay
             }
         }
 
+        // Only decode jobs that appear on screen. The icon size is fixed even
+        // while resizing; keep just the final pixels until the form is disposed.
+        private static Image LoadJobIcon(Assembly assembly, string name)
+        {
+            using (var stream = assembly.GetManifestResourceStream(name))
+            {
+                if (stream == null) return null;
+                using (var source = Image.FromStream(stream))
+                using (var image = new Bitmap(source))
+                {
+                    var result = new Bitmap(30, 30, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                    using (var g = Graphics.FromImage(result))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(image, new Rectangle(0, 0, 30, 30));
+                    }
+                    return result;
+                }
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            if (disposing && !this.disposing)
             {
                 this.disposing = true;
                 boundsCaptureStopped = true;
                 StopBoundsSaveTimer(false);
                 tracker.StateChanged -= OnStateChanged;
-                foreach (var image in jobImages.Values) image.Dispose();
+                foreach (var image in jobImages.Values)
+                    if (image.IsValueCreated) image.Value?.Dispose();
                 markerSprite?.Dispose();
+                titleLarge.Dispose(); titleSmall.Dispose();
+                statusLocked.Dispose(); statusUnlocked.Dispose();
+                jobFont.Dispose(); nameLarge.Dispose(); nameSmall.Dispose();
+                labelFont.Dispose(); markerFont.Dispose();
+                centered.Dispose(); nameFormat.Dispose();
                 Region?.Dispose();
             }
             base.Dispose(disposing);

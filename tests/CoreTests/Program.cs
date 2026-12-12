@@ -61,6 +61,7 @@ internal static partial class Program
             RunUpdateTests(root);
             RunNetworkTests().GetAwaiter().GetResult();
             RunLiveReleaseTest().GetAwaiter().GetResult();
+            RunMarkerTests();
             RunUiTests(root);
             RunSettingsPersistenceTests(root).GetAwaiter().GetResult();
         }

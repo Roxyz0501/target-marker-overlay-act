@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Condition="'$(PluginReference)' == ''" Include="../../src/TargetMarkerOverlay/TargetMarkerOverlay.csproj" />
+    <Reference Condition="'$(PluginReference)' != ''" Include="TargetMarkerOverlay" HintPath="$(PluginReference)" Private="true" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+</Project>
